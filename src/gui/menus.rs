@@ -938,7 +938,7 @@ impl MusicPlayer {
                                 },
                                 |window, cx| {
                                     let view =
-                                        cx.new(|cx| DesktopLyricsView::new(player, window, cx));
+                                        cx.new(|cx| super::floating_views::DesktopLyricsView::new(player, window, cx));
                                     cx.new(|cx| Root::new(view, window, cx))
                                 },
                             );
@@ -1095,7 +1095,7 @@ impl MusicPlayer {
                 .item(PopupMenuItem::new(s_float_playlist).on_click({
                     let pl = pl.clone();
                     move |_, _, cx| {
-                        open_floating_playlist(cx, pl.clone());
+                        super::floating_views::open_floating_playlist(cx, pl.clone());
                     }
                 }))
                 .item(PopupMenuItem::new(s_toggle_menubar).on_click({
@@ -1160,7 +1160,7 @@ impl MusicPlayer {
                     ),
                 )
                 .item(PopupMenuItem::new(s_always_on_top).on_click(|_, _, _| {
-                    toggle_always_on_top();
+                    super::floating_views::toggle_always_on_top();
                 }))
             },
         )
