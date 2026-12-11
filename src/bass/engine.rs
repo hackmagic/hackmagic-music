@@ -7,7 +7,7 @@ use crate::error::{PlayerError, Result};
 use crate::bass::sys;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::Duration;
 
 struct MappedTrack {
@@ -19,6 +19,13 @@ struct MappedTrack {
 
 /// Global WASAPI callback stream handle. Set by engine when starting playback.
 static WASAPI_STREAM: AtomicU32 = AtomicU32::new(0);
+
+/// Lock a mutex, recovering the inner value if a previous holder panicked.
+/// Avoids `.lock().unwrap()` in production code and keeps the engine usable
+/// after a panic elsewhere instead of turning one failure into a poisoned lock.
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// WASAPI callback — called from WASAPI output thread to fill audio buffer.
 unsafe extern "system" fn wasapi_proc(buffer: *mut c_void, length: u32, _user: *mut c_void) -> u32 {
@@ -43,24 +50,24 @@ pub struct BassEngine {
     reverb_handle: Mutex<u32>,
     /// Current device index
     _device: Mutex<u32>,
-    /// Volume (0-100)
-    volume: Mutex<f32>,
-    /// Speed multiplier
-    speed: Mutex<f32>,
+    /// Volume (0-100). Atomic: read from the GUI poll path, never needs a lock.
+    volume: AtomicU32,
+    /// Speed multiplier (stored as f32 bits). Atomic for the same reason.
+    speed: AtomicU32,
     /// Pitch shift (semitones)
-    pitch: Mutex<i32>,
+    pitch: AtomicI32,
     /// Fade in/out effect
-    fade_effect: Mutex<bool>,
+    fade_effect: AtomicBool,
     /// Fade time in milliseconds
-    fade_time: Mutex<u32>,
+    fade_time: AtomicU32,
     /// `SoundFont` handle (0 = not loaded)
     midi_font: Mutex<u32>,
     /// Whether current file is MIDI
-    is_midi_file: Mutex<bool>,
-    /// `ReplayGain` dB adjustment (0.0 = off)
-    replaygain_db: Mutex<f32>,
+    is_midi_file: AtomicBool,
+    /// `ReplayGain` dB adjustment (0.0 = off), stored as f32 bits
+    replaygain_db: AtomicU32,
     /// Whether WASAPI output is active
-    wasapi_active: Mutex<bool>,
+    wasapi_active: AtomicBool,
     /// Memory-mapped region for the current audio file (kept alive while stream is active).
     mmap: Mutex<Option<memmap2::Mmap>>,
     /// Preloaded next track (mmap + stream) for gapless transition.
@@ -85,15 +92,15 @@ impl BassEngine {
             eq_handles: Mutex::new([0; 10]),
             reverb_handle: Mutex::new(0),
             _device: Mutex::new(0),
-            volume: Mutex::new(80.0),
-            speed: Mutex::new(1.0),
-            pitch: Mutex::new(0),
-            fade_effect: Mutex::new(true),
-            fade_time: Mutex::new(500),
+            volume: AtomicU32::new(80),
+            speed: AtomicU32::new(1.0f32.to_bits()),
+            pitch: AtomicI32::new(0),
+            fade_effect: AtomicBool::new(true),
+            fade_time: AtomicU32::new(500),
             midi_font: Mutex::new(0),
-            is_midi_file: Mutex::new(false),
-            replaygain_db: Mutex::new(0.0),
-            wasapi_active: Mutex::new(false),
+            is_midi_file: AtomicBool::new(false),
+            replaygain_db: AtomicU32::new(0.0f32.to_bits()),
+            wasapi_active: AtomicBool::new(false),
             mmap: Mutex::new(None),
             preload: Mutex::new(None),
         }
@@ -135,20 +142,20 @@ impl PlayerEngine for BassEngine {
                 match sys::BASS_WASAPI_Init(device, freq, chans, flags, buffer, period, Some(wasapi_proc as sys::WASAPIPROC), std::ptr::null_mut()) {
                     Ok(()) => {
                         tracing::info!("[BASS] WASAPI initialized (exclusive={})", wasapi_exclusive);
-                        *self.wasapi_active.lock().unwrap() = true;
+                        self.wasapi_active.store(true, Ordering::SeqCst);
                     }
                     Err(e) => {
                         tracing::warn!("[BASS] WASAPI_Init failed: {}, falling back to DirectSound", e);
-                        *self.wasapi_active.lock().unwrap() = false;
+                        self.wasapi_active.store(false, Ordering::SeqCst);
                     }
                 }
             } else {
                 tracing::warn!("[BASS] WASAPI not available, falling back to DirectSound");
-                *self.wasapi_active.lock().unwrap() = false;
+                self.wasapi_active.store(false, Ordering::SeqCst);
             }
         }
 
-        if !*self.wasapi_active.lock().unwrap() {
+        if !self.wasapi_active.load(Ordering::SeqCst) {
             sys::BASS_Init(-1, 44100, sys::BASS_DEVICE_CPSPEAKERS, std::ptr::null_mut(), std::ptr::null_mut())
                 .map_err(|e| PlayerError::BassError(format!("BASS_Init failed: {e}")))?;
             sys::BASS_Start()
@@ -164,7 +171,7 @@ impl PlayerEngine for BassEngine {
             match sys::BASS_MIDI_FontInit(sf_path_wide.as_ptr(), sys::BASS_MIDI_FONT_GM) {
                 Ok(font) => {
                     let _ = sys::BASS_MIDI_FontLoad(font, -1, -1);
-                    *self.midi_font.lock().unwrap() = font;
+                    *lock_or_recover(&self.midi_font) = font;
                     tracing::info!("SoundFont loaded: {}", cfg.midi.soundfont);
                 }
                 Err(e) => {
@@ -179,11 +186,11 @@ impl PlayerEngine for BassEngine {
     fn uninit(&self) -> Result<()> {
         self.close()?;
         // Free SoundFont
-        let font = *self.midi_font.lock().unwrap();
+        let font = *lock_or_recover(&self.midi_font);
         if font != 0 {
             let _ = sys::BASS_MIDI_FontFree(font);
         }
-        if *self.wasapi_active.lock().unwrap() {
+        if self.wasapi_active.load(Ordering::SeqCst) {
             sys::BASS_WASAPI_Free()
                 .map_err(|e| PlayerError::BassError(format!("BASS_WASAPI_Free failed: {e}")))?;
         } else {
@@ -197,24 +204,24 @@ impl PlayerEngine for BassEngine {
         tracing::debug!("[BASS] open(\"{}\")", path);
 
         {
-            let mut preload = self.preload.lock().unwrap();
+            let mut preload = lock_or_recover(&self.preload);
             if let Some(p) = preload.take() {
                 if p.path == path {
                     tracing::debug!("[BASS] swapped preloaded track");
-                    let old_tempo = *self.tempo_stream.lock().unwrap();
-                    let old_stream = *self.stream.lock().unwrap();
+                    let old_tempo = *lock_or_recover(&self.tempo_stream);
+                    let old_stream = *lock_or_recover(&self.stream);
                     if old_tempo != 0 { let _ = sys::BASS_StreamFree(old_tempo); }
                     if old_stream != 0 && old_stream != old_tempo { let _ = sys::BASS_StreamFree(old_stream); }
-                    *self.mmap.lock().unwrap() = Some(p.mmap);
-                    *self.stream.lock().unwrap() = p.stream;
-                    *self.tempo_stream.lock().unwrap() = p.tempo_stream;
-                    *self.eq_handles.lock().unwrap() = [0; 10];
-                    *self.reverb_handle.lock().unwrap() = 0;
-                    let vol = *self.volume.lock().unwrap();
+                    *lock_or_recover(&self.mmap) = Some(p.mmap);
+                    *lock_or_recover(&self.stream) = p.stream;
+                    *lock_or_recover(&self.tempo_stream) = p.tempo_stream;
+                    *lock_or_recover(&self.eq_handles) = [0; 10];
+                    *lock_or_recover(&self.reverb_handle) = 0;
+                    let vol = self.volume.load(Ordering::SeqCst) as f32;
                     let _ = sys::BASS_ChannelSetAttribute(p.tempo_stream, sys::BASS_ATTRIB_VOL, vol / 100.0);
-                    let speed = *self.speed.lock().unwrap();
+                    let speed = f32::from_bits(self.speed.load(Ordering::SeqCst));
                     let _ = self.apply_speed(p.tempo_stream, speed);
-                    let pitch = *self.pitch.lock().unwrap();
+                    let pitch = self.pitch.load(Ordering::SeqCst);
                     let _ = self.apply_pitch(p.tempo_stream, pitch);
                     return Ok(());
                 }
@@ -231,9 +238,9 @@ impl PlayerEngine for BassEngine {
             || path.ends_with(".MID") || path.ends_with(".MIDI") || path.ends_with(".RMI");
         let is_url = path.starts_with("http://") || path.starts_with("https://") || path.starts_with("ftp://") || path.starts_with("mms://");
 
-        *self.is_midi_file.lock().unwrap() = is_midi && !is_url && sys::is_bass_midi_loaded();
+        self.is_midi_file.store(is_midi && !is_url && sys::is_bass_midi_loaded(), Ordering::SeqCst);
 
-        if *self.is_midi_file.lock().unwrap() {
+        if self.is_midi_file.load(Ordering::SeqCst) {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let stream = sys::BASS_MIDI_StreamCreateFile(
                 0,
@@ -243,11 +250,11 @@ impl PlayerEngine for BassEngine {
                 0, // default freq (44100)
             ).map_err(|e| PlayerError::CannotOpen(format!("Cannot open MIDI '{path}': {e}")))?;
 
-            *self.stream.lock().unwrap() = stream;
-            *self.tempo_stream.lock().unwrap() = stream; // same handle for MIDI
+            *lock_or_recover(&self.stream) = stream;
+            *lock_or_recover(&self.tempo_stream) = stream; // same handle for MIDI
 
             // Set SoundFont on the stream
-            let font = *self.midi_font.lock().unwrap();
+            let font = *lock_or_recover(&self.midi_font);
             if font != 0 {
                 let midi_font = sys::BASS_MIDI_FONT { font, preset: -1, bank: -1, flags: 0 };
                 let _ = sys::BASS_MIDI_StreamSetFonts(stream, &raw const midi_font, 1);
@@ -256,7 +263,7 @@ impl PlayerEngine for BassEngine {
             }
 
             // Set volume
-            let vol = *self.volume.lock().unwrap();
+            let vol = self.volume.load(Ordering::SeqCst) as f32;
             let _ = sys::BASS_ChannelSetAttribute(stream, sys::BASS_ATTRIB_VOL, vol / 100.0);
         } else {
             // BASS_FX 可用时用 decode channel + tempo stream 包装（支持变速变调）；
@@ -294,12 +301,12 @@ impl PlayerEngine for BassEngine {
                     flags,
                 );
                 if result.is_ok() {
-                    *self.mmap.lock().unwrap() = Some(mmap);
+                    *lock_or_recover(&self.mmap) = Some(mmap);
                 }
                 result
             }.map_err(|e| PlayerError::CannotOpen(format!("Cannot open '{path}': {e}")))?;
 
-            *self.stream.lock().unwrap() = stream;
+            *lock_or_recover(&self.stream) = stream;
 
             // tempo stream 需要额外的 bass_fx.dll；缺失时降级直接用原 stream 播放
             let tempo = if bass_fx_available {
@@ -316,23 +323,23 @@ impl PlayerEngine for BassEngine {
                 stream
             };
 
-            *self.tempo_stream.lock().unwrap() = tempo;
+            *lock_or_recover(&self.tempo_stream) = tempo;
 
-            let vol = *self.volume.lock().unwrap();
+            let vol = self.volume.load(Ordering::SeqCst) as f32;
             sys::BASS_ChannelSetAttribute(tempo, sys::BASS_ATTRIB_VOL, vol / 100.0)
                 .map_err(|e| PlayerError::BassError(format!("Failed to set volume: {e}")))?;
 
-            let speed = *self.speed.lock().unwrap();
+            let speed = f32::from_bits(self.speed.load(Ordering::SeqCst));
             self.apply_speed(tempo, speed)?;
 
-            let pitch = *self.pitch.lock().unwrap();
+            let pitch = self.pitch.load(Ordering::SeqCst);
             self.apply_pitch(tempo, pitch)?;
         }
 
         // Apply ReplayGain dB
-        let rg_db = *self.replaygain_db.lock().unwrap();
+        let rg_db = f32::from_bits(self.replaygain_db.load(Ordering::SeqCst));
         if rg_db != 0.0 {
-            let ch = *self.tempo_stream.lock().unwrap();
+            let ch = *lock_or_recover(&self.tempo_stream);
             let _ = sys::BASS_ChannelSetAttribute(ch, sys::BASS_ATTRIB_DB_GAIN, rg_db);
         }
 
@@ -341,21 +348,21 @@ impl PlayerEngine for BassEngine {
     }
 
     fn close(&self) -> Result<()> {
-        let mut stream = self.stream.lock().unwrap();
-        let mut tempo = self.tempo_stream.lock().unwrap();
+        let mut stream = lock_or_recover(&self.stream);
+        let mut tempo = lock_or_recover(&self.tempo_stream);
 
         // Reset EQ and reverb handles (they're tied to the old stream)
-        *self.eq_handles.lock().unwrap() = [0; 10];
-        *self.reverb_handle.lock().unwrap() = 0;
+        *lock_or_recover(&self.eq_handles) = [0; 10];
+        *lock_or_recover(&self.reverb_handle) = 0;
 
-        if *self.wasapi_active.lock().unwrap() {
+        if self.wasapi_active.load(Ordering::SeqCst) {
             let _ = sys::BASS_WASAPI_Stop(1);
             WASAPI_STREAM.store(0, Ordering::SeqCst);
         }
 
         if *tempo != 0 {
-            if !*self.wasapi_active.lock().unwrap() && *self.fade_effect.lock().unwrap() {
-                let fade_ms = (*self.fade_time.lock().unwrap()).min(200);
+            if !self.wasapi_active.load(Ordering::SeqCst) && self.fade_effect.load(Ordering::SeqCst) {
+                let fade_ms = (self.fade_time.load(Ordering::SeqCst)).min(200);
                 let _ = sys::BASS_ChannelSlideAttribute(*tempo, sys::BASS_ATTRIB_VOL, 0.0, fade_ms);
             }
             let _ = sys::BASS_StreamFree(*tempo);
@@ -367,27 +374,27 @@ impl PlayerEngine for BassEngine {
             }
             *stream = 0;
         }
-        *self.mmap.lock().unwrap() = None;
-        *self.state.lock().unwrap() = EngineState::Stopped;
+        *lock_or_recover(&self.mmap) = None;
+        *lock_or_recover(&self.state) = EngineState::Stopped;
         Ok(())
     }
 
     fn play(&self) -> Result<()> {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo == 0 {
             return Err(PlayerError::NoTrack);
         }
 
-        if *self.wasapi_active.lock().unwrap() {
+        if self.wasapi_active.load(Ordering::SeqCst) {
             WASAPI_STREAM.store(tempo, Ordering::SeqCst);
             sys::BASS_WASAPI_Start()
                 .map_err(|e| {
                     tracing::error!("[BASS] WASAPI_Start failed: {}", e);
                     PlayerError::Playback(format!("Cannot start WASAPI: {e}"))
                 })?;
-        } else if *self.fade_effect.lock().unwrap() {
-            let fade_ms = *self.fade_time.lock().unwrap();
-            let target_vol = *self.volume.lock().unwrap() / 100.0;
+        } else if self.fade_effect.load(Ordering::SeqCst) {
+            let fade_ms = self.fade_time.load(Ordering::SeqCst);
+            let target_vol = self.volume.load(Ordering::SeqCst) as f32 / 100.0;
             sys::BASS_ChannelSetAttribute(tempo, sys::BASS_ATTRIB_VOL, 0.0)
                 .map_err(|e| PlayerError::Playback(format!("Cannot set volume: {e}")))?;
             sys::BASS_ChannelPlay(tempo, 0)
@@ -402,12 +409,12 @@ impl PlayerEngine for BassEngine {
                     PlayerError::Playback(format!("Cannot play: {e}"))
                 })?;
         }
-        *self.state.lock().unwrap() = EngineState::Playing;
+        *lock_or_recover(&self.state) = EngineState::Playing;
         Ok(())
     }
 
     fn pause(&self) -> Result<()> {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo == 0 {
             return Err(PlayerError::NoTrack);
         }
@@ -415,14 +422,14 @@ impl PlayerEngine for BassEngine {
         // 先把状态读进局部变量再 match：若直接 `match *self.state.lock()`，
         // scrutinee 的 MutexGuard 会存活到整个 match 结束，arm 内部再次
         // state.lock() 就会同线程自死锁（UI 冻结的根因）。
-        let current = *self.state.lock().unwrap();
+        let current = *lock_or_recover(&self.state);
         match current {
             EngineState::Playing => {
-                if *self.wasapi_active.lock().unwrap() {
+                if self.wasapi_active.load(Ordering::SeqCst) {
                     sys::BASS_WASAPI_Stop(0)
                         .map_err(|e| PlayerError::Playback(format!("Cannot pause WASAPI: {e}")))?;
-                } else if *self.fade_effect.lock().unwrap() {
-                    let fade_ms = *self.fade_time.lock().unwrap();
+                } else if self.fade_effect.load(Ordering::SeqCst) {
+                    let fade_ms = self.fade_time.load(Ordering::SeqCst);
                     sys::BASS_ChannelSlideAttribute(tempo, sys::BASS_ATTRIB_VOL, 0.0, fade_ms)
                         .map_err(|e| PlayerError::Playback(format!("Cannot fade out: {e}")))?;
                     sys::BASS_ChannelPause(tempo)
@@ -431,23 +438,23 @@ impl PlayerEngine for BassEngine {
                     sys::BASS_ChannelPause(tempo)
                         .map_err(|e| PlayerError::Playback(format!("Cannot pause: {e}")))?;
                 }
-                *self.state.lock().unwrap() = EngineState::Paused;
+                *lock_or_recover(&self.state) = EngineState::Paused;
             }
             EngineState::Paused => {
-                if *self.wasapi_active.lock().unwrap() {
+                if self.wasapi_active.load(Ordering::SeqCst) {
                     WASAPI_STREAM.store(tempo, Ordering::SeqCst);
                     sys::BASS_WASAPI_Start()
                         .map_err(|e| PlayerError::Playback(format!("Cannot resume WASAPI: {e}")))?;
                 } else {
-                    if *self.fade_effect.lock().unwrap() {
-                        let target_vol = *self.volume.lock().unwrap() / 100.0;
-                        sys::BASS_ChannelSlideAttribute(tempo, sys::BASS_ATTRIB_VOL, target_vol, *self.fade_time.lock().unwrap())
+                    if self.fade_effect.load(Ordering::SeqCst) {
+                        let target_vol = self.volume.load(Ordering::SeqCst) as f32 / 100.0;
+                        sys::BASS_ChannelSlideAttribute(tempo, sys::BASS_ATTRIB_VOL, target_vol, self.fade_time.load(Ordering::SeqCst))
                             .ok();
                     }
                     sys::BASS_ChannelPlay(tempo, 0)
                         .map_err(|e| PlayerError::Playback(format!("Cannot resume: {e}")))?;
                 }
-                *self.state.lock().unwrap() = EngineState::Playing;
+                *lock_or_recover(&self.state) = EngineState::Playing;
             }
             _ => {}
         }
@@ -455,29 +462,29 @@ impl PlayerEngine for BassEngine {
     }
 
     fn stop(&self) -> Result<()> {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo != 0 {
-            if *self.wasapi_active.lock().unwrap() {
+            if self.wasapi_active.load(Ordering::SeqCst) {
                 let _ = sys::BASS_WASAPI_Stop(1);
                 WASAPI_STREAM.store(0, Ordering::SeqCst);
-            } else if *self.fade_effect.lock().unwrap() {
-                let fade_ms = *self.fade_time.lock().unwrap();
+            } else if self.fade_effect.load(Ordering::SeqCst) {
+                let fade_ms = self.fade_time.load(Ordering::SeqCst);
                 let _ = sys::BASS_ChannelSlideAttribute(tempo, sys::BASS_ATTRIB_VOL, 0.0, fade_ms);
                 let _ = sys::BASS_ChannelStop(tempo);
             } else {
                 let _ = sys::BASS_ChannelStop(tempo);
             }
         }
-        *self.state.lock().unwrap() = EngineState::Stopped;
+        *lock_or_recover(&self.state) = EngineState::Stopped;
         Ok(())
     }
 
     fn state(&self) -> EngineState {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo == 0 {
             return EngineState::Stopped;
         }
-        if *self.wasapi_active.lock().unwrap() {
+        if self.wasapi_active.load(Ordering::SeqCst) {
             if sys::BASS_WASAPI_IsStarted() != 0 && sys::BASS_ChannelIsActive(tempo) == sys::BASS_ACTIVE_PLAYING {
                 EngineState::Playing
             } else if sys::BASS_WASAPI_IsStarted() == 0 && sys::BASS_ChannelIsActive(tempo) == sys::BASS_ACTIVE_PLAYING {
@@ -496,7 +503,7 @@ impl PlayerEngine for BassEngine {
     }
 
     fn position(&self) -> Duration {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo == 0 {
             return Duration::ZERO;
         }
@@ -506,12 +513,12 @@ impl PlayerEngine for BassEngine {
     }
 
     fn duration(&self) -> Duration {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo == 0 {
             return Duration::ZERO;
         }
         // Get length from the original stream
-        let stream = *self.stream.lock().unwrap();
+        let stream = *lock_or_recover(&self.stream);
         if stream == 0 {
             return Duration::ZERO;
         }
@@ -521,7 +528,7 @@ impl PlayerEngine for BassEngine {
     }
 
     fn seek(&self, pos: Duration) -> Result<()> {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo == 0 {
             return Err(PlayerError::NoTrack);
         }
@@ -532,9 +539,10 @@ impl PlayerEngine for BassEngine {
     }
 
     fn set_volume(&self, vol: u32) -> Result<()> {
-        let vol = vol.clamp(0, 100) as f32 / 100.0;
-        *self.volume.lock().unwrap() = vol * 100.0;
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let vol_int = vol.min(100);
+        self.volume.store(vol_int, Ordering::SeqCst);
+        let vol = vol_int as f32 / 100.0;
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo != 0 {
             sys::BASS_ChannelSetAttribute(tempo, sys::BASS_ATTRIB_VOL, vol)
                 .map_err(|e| PlayerError::BassError(format!("Set volume failed: {e}")))?;
@@ -543,13 +551,13 @@ impl PlayerEngine for BassEngine {
     }
 
     fn volume(&self) -> u32 {
-        (*self.volume.lock().unwrap() as u32).min(100)
+        self.volume.load(Ordering::SeqCst).min(100)
     }
 
     fn set_speed(&self, speed: f32) -> Result<()> {
         let speed = speed.clamp(0.1, 4.0);
-        *self.speed.lock().unwrap() = speed;
-        let tempo = *self.tempo_stream.lock().unwrap();
+        self.speed.store(speed.to_bits(), Ordering::SeqCst);
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo != 0 {
             self.apply_speed(tempo, speed)?;
         }
@@ -557,13 +565,13 @@ impl PlayerEngine for BassEngine {
     }
 
     fn speed(&self) -> f32 {
-        *self.speed.lock().unwrap()
+        f32::from_bits(self.speed.load(Ordering::SeqCst))
     }
 
     fn set_pitch(&self, pitch: i32) -> Result<()> {
         let pitch = pitch.clamp(-12, 12);
-        *self.pitch.lock().unwrap() = pitch;
-        let tempo = *self.tempo_stream.lock().unwrap();
+        self.pitch.store(pitch, Ordering::SeqCst);
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo != 0 {
             self.apply_pitch(tempo, pitch)?;
         }
@@ -571,14 +579,14 @@ impl PlayerEngine for BassEngine {
     }
 
     fn pitch(&self) -> i32 {
-        *self.pitch.lock().unwrap()
+        self.pitch.load(Ordering::SeqCst)
     }
 
     fn set_equalizer(&self, band: usize, gain: i32) -> Result<()> {
         if band > 9 {
             return Err(PlayerError::BassError("Equalizer band out of range (0-9)".into()));
         }
-        if *self.is_midi_file.lock().unwrap() {
+        if self.is_midi_file.load(Ordering::SeqCst) {
             return Ok(()); // MIDI streams don't support DSP FX
         }
         // EQ 依赖 BASS_FX 的 BFX 效果类型与参数符号。若 bass_fx.dll 缺失或导出不全，
@@ -590,7 +598,7 @@ impl PlayerEngine for BassEngine {
                 "Equalizer needs BASS_FX (missing: {missing}); re-run download-bass.ps1 to fetch a matching bass_fx.dll"
             )));
         }
-        let stream = *self.stream.lock().unwrap();
+        let stream = *lock_or_recover(&self.stream);
         if stream == 0 {
             return Ok(()); // Silent ignore if no stream
         }
@@ -598,7 +606,7 @@ impl PlayerEngine for BassEngine {
         let gain_f32 = (gain as f32).clamp(-15.0, 15.0);
 
         // Get or create FX handle for this band
-        let mut handles = self.eq_handles.lock().unwrap();
+        let mut handles = lock_or_recover(&self.eq_handles);
         if handles[band] == 0 {
             // Create a new peak EQ effect for this band
             let fx_handle = sys::BASS_ChannelSetFX(stream, sys::BASS_FX_BFX_PEAKEQ, 0).map_err(|e| {
@@ -627,14 +635,14 @@ impl PlayerEngine for BassEngine {
 
     fn equalizer(&self) -> [i32; 10] {
         let mut gains = [0i32; 10];
-        if *self.is_midi_file.lock().unwrap() {
+        if self.is_midi_file.load(Ordering::SeqCst) {
             return gains;
         }
-        let stream = *self.stream.lock().unwrap();
+        let stream = *lock_or_recover(&self.stream);
         if stream == 0 {
             return gains;
         }
-        let handles = self.eq_handles.lock().unwrap();
+        let handles = lock_or_recover(&self.eq_handles);
         for (i, handle) in handles.iter().enumerate() {
             if *handle == 0 {
                 continue;
@@ -654,15 +662,15 @@ impl PlayerEngine for BassEngine {
     }
 
     fn set_reverb(&self, mix: u32, time: u32) -> Result<()> {
-        if *self.is_midi_file.lock().unwrap() {
+        if self.is_midi_file.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let stream = *self.stream.lock().unwrap();
+        let stream = *lock_or_recover(&self.stream);
         if stream == 0 {
             return Ok(());
         }
 
-        let mut rev_handle = self.reverb_handle.lock().unwrap();
+        let mut rev_handle = lock_or_recover(&self.reverb_handle);
         if *rev_handle == 0 {
             *rev_handle = sys::BASS_ChannelSetFX(stream, sys::BASS_DX8_REVERB, 1)
                 .map_err(|e| PlayerError::BassError(format!("Cannot create reverb FX: {e}")))?;
@@ -686,15 +694,15 @@ impl PlayerEngine for BassEngine {
     }
 
     fn clear_reverb(&self) -> Result<()> {
-        if *self.is_midi_file.lock().unwrap() {
+        if self.is_midi_file.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let stream = *self.stream.lock().unwrap();
-        let rev_handle = *self.reverb_handle.lock().unwrap();
+        let stream = *lock_or_recover(&self.stream);
+        let rev_handle = *lock_or_recover(&self.reverb_handle);
         if stream != 0 && rev_handle != 0 {
             let _ = sys::BASS_ChannelRemoveFX(stream, rev_handle);
         }
-        *self.reverb_handle.lock().unwrap() = 0;
+        *lock_or_recover(&self.reverb_handle) = 0;
         Ok(())
     }
 
@@ -703,7 +711,7 @@ impl PlayerEngine for BassEngine {
     }
 
     fn fft_data_with_size(&self, fft_size: u32) -> Vec<f32> {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         if tempo == 0 {
             return vec![0.0; (fft_size / 2) as usize];
         }
@@ -721,12 +729,12 @@ impl PlayerEngine for BassEngine {
     }
 
     fn song_is_over(&self) -> bool {
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let tempo = *lock_or_recover(&self.tempo_stream);
         tempo != 0 && sys::BASS_ChannelIsActive(tempo) == sys::BASS_ACTIVE_STOPPED
     }
 
     fn is_midi(&self) -> bool {
-        *self.is_midi_file.lock().unwrap()
+        self.is_midi_file.load(Ordering::SeqCst)
     }
 
     fn set_replaygain(&self, gain_db: f32) {
@@ -734,7 +742,7 @@ impl PlayerEngine for BassEngine {
     }
 
     fn crossfade_out(&self, time_ms: u32) {
-        let ch = *self.tempo_stream.lock().unwrap();
+        let ch = *lock_or_recover(&self.tempo_stream);
         if ch == 0 { return; }
         let _ = sys::BASS_ChannelSlideAttribute(ch, sys::BASS_ATTRIB_VOL, 0.0, time_ms);
     }
@@ -744,8 +752,8 @@ impl BassEngine {
     /// 判断当前是否处于降级模式（没有 BASS_FX，tempo_stream 就是原 decode stream）。
     /// 降级模式下 `BASS_ATTRIB_TEMPO` / `BASS_ATTRIB_TEMPO_PITCH` 都不可用。
     fn is_fallback_mode(&self) -> bool {
-        let stream = *self.stream.lock().unwrap();
-        let tempo = *self.tempo_stream.lock().unwrap();
+        let stream = *lock_or_recover(&self.stream);
+        let tempo = *lock_or_recover(&self.tempo_stream);
         stream != 0 && stream == tempo
     }
 
@@ -772,14 +780,14 @@ impl BassEngine {
     }
 
     pub fn set_fade(&self, enabled: bool, time_ms: u32) {
-        *self.fade_effect.lock().unwrap() = enabled;
-        *self.fade_time.lock().unwrap() = time_ms;
+        self.fade_effect.store(enabled, Ordering::SeqCst);
+        self.fade_time.store(time_ms, Ordering::SeqCst);
     }
 
     /// Set `ReplayGain` adjustment (dB). Call before or during playback.
     pub fn set_replaygain(&self, gain_db: f32) {
-        *self.replaygain_db.lock().unwrap() = gain_db;
-        let ch = *self.tempo_stream.lock().unwrap();
+        self.replaygain_db.store(gain_db.to_bits(), Ordering::SeqCst);
+        let ch = *lock_or_recover(&self.tempo_stream);
         if ch != 0 {
             let _ = sys::BASS_ChannelSetAttribute(ch, sys::BASS_ATTRIB_DB_GAIN, gain_db);
         }
@@ -822,7 +830,7 @@ impl BassEngine {
         } else {
             stream
         };
-        let mut preload = self.preload.lock().unwrap();
+        let mut preload = lock_or_recover(&self.preload);
         if let Some(old) = preload.replace(MappedTrack { path: path.to_string(), mmap, stream, tempo_stream: tempo }) {
             let _ = sys::BASS_StreamFree(old.tempo_stream);
             if old.stream != old.tempo_stream {
@@ -870,13 +878,36 @@ mod tests {
     #[test]
     fn bass_engine_new_defaults() {
         let engine = BassEngine::new();
-        assert_eq!(*engine.stream.lock().unwrap(), 0);
-        assert_eq!(*engine.tempo_stream.lock().unwrap(), 0);
-        assert_eq!(*engine.volume.lock().unwrap(), 80.0);
-        assert_eq!(*engine.speed.lock().unwrap(), 1.0);
-        assert_eq!(*engine.pitch.lock().unwrap(), 0);
-        assert_eq!(*engine.fade_time.lock().unwrap(), 500);
-        assert_eq!(*engine.replaygain_db.lock().unwrap(), 0.0);
+        assert_eq!(*lock_or_recover(&engine.stream), 0);
+        assert_eq!(*lock_or_recover(&engine.tempo_stream), 0);
+        assert_eq!(engine.volume.load(Ordering::SeqCst), 80);
+        assert_eq!(f32::from_bits(engine.speed.load(Ordering::SeqCst)), 1.0);
+        assert_eq!(engine.pitch.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.fade_time.load(Ordering::SeqCst), 500);
+        assert_eq!(f32::from_bits(engine.replaygain_db.load(Ordering::SeqCst)), 0.0);
+    }
+
+    #[test]
+    fn bass_engine_scalar_state_roundtrip() {
+        let engine = BassEngine::new();
+        // 没有打开的流（tempo_stream == 0）时 setter 只更新内部状态，不会触碰音频设备。
+        engine.set_volume(37).expect("set_volume must succeed without a stream");
+        assert_eq!(engine.volume(), 37);
+
+        engine.set_volume(999).expect("out-of-range volume is clamped");
+        assert_eq!(engine.volume(), 100);
+
+        engine.set_speed(1.5).expect("set_speed must succeed without a stream");
+        assert!((engine.speed() - 1.5).abs() < f32::EPSILON);
+
+        engine.set_speed(9.0).expect("out-of-range speed is clamped");
+        assert!((engine.speed() - 4.0).abs() < f32::EPSILON);
+
+        engine.set_pitch(-3).expect("set_pitch must succeed without a stream");
+        assert_eq!(engine.pitch(), -3);
+
+        engine.set_pitch(99).expect("out-of-range pitch is clamped");
+        assert_eq!(engine.pitch(), 12);
     }
 
     #[test]
@@ -889,19 +920,19 @@ mod tests {
     fn bass_engine_set_fade() {
         let engine = BassEngine::new();
         engine.set_fade(false, 1000);
-        assert!(!(*engine.fade_effect.lock().unwrap()));
-        assert_eq!(*engine.fade_time.lock().unwrap(), 1000);
+        assert!(!engine.fade_effect.load(Ordering::SeqCst));
+        assert_eq!(engine.fade_time.load(Ordering::SeqCst), 1000);
 
         engine.set_fade(true, 200);
-        assert!(*engine.fade_effect.lock().unwrap());
-        assert_eq!(*engine.fade_time.lock().unwrap(), 200);
+        assert!(engine.fade_effect.load(Ordering::SeqCst));
+        assert_eq!(engine.fade_time.load(Ordering::SeqCst), 200);
     }
 
     #[test]
     fn bass_engine_set_replaygain_stores_value() {
         let engine = BassEngine::new();
         engine.set_replaygain(3.5);
-        assert_eq!(*engine.replaygain_db.lock().unwrap(), 3.5);
+        assert_eq!(f32::from_bits(engine.replaygain_db.load(Ordering::SeqCst)), 3.5);
     }
 
     #[test]
@@ -914,7 +945,6 @@ mod tests {
     #[test]
     fn bass_engine_default_state() {
         let engine = BassEngine::new();
-        let state = engine.state.lock().unwrap();
-        assert!(matches!(*state, EngineState::Stopped));
+        assert!(matches!(*lock_or_recover(&engine.state), EngineState::Stopped));
     }
 }
