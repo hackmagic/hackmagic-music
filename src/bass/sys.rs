@@ -384,11 +384,17 @@ macro_rules! load_fn {
 
 /// Get the last BASS error code
 pub fn get_bass_error_code() -> i32 {
-    BASS_LIB.get().map_or(BASS_ERROR_UNKNOWN, |lib| unsafe {
-            let sym: libloading::Symbol<unsafe extern "system" fn() -> i32> =
-                lib.get(b"BASS_ErrorGetCode").unwrap();
-            sym()
-        })
+    BASS_LIB.get().map_or(BASS_ERROR_UNKNOWN, |lib| {
+        // SAFETY: BASS_LIB was loaded successfully, so BASS_ErrorGetCode comes
+        // from the same DLL. A missing symbol degrades to BASS_ERROR_UNKNOWN
+        // instead of panicking inside error reporting.
+        unsafe {
+            match lib.get::<unsafe extern "system" fn() -> i32>(b"BASS_ErrorGetCode") {
+                Ok(sym) => sym(),
+                Err(_) => BASS_ERROR_UNKNOWN,
+            }
+        }
+    })
 }
 
 fn get_bass_error() -> String {
@@ -708,10 +714,15 @@ pub fn get_device_name(device: u32) -> Option<String> {
         flags: 0,
     };
     if BASS_GetDeviceInfo(device, &raw mut info) && !info.name.is_null() {
-        #[allow(clippy::maybe_infinite_iter)]
         unsafe {
-            let len = (0..).find(|&i| *info.name.offset(i) == 0).unwrap_or(0);
-            let slice = std::slice::from_raw_parts(info.name, len.try_into().unwrap());
+            // 有界扫描 NUL 结尾的 UTF-16 字符串：长度本身就是 usize，
+            // 不需要 isize -> usize 的转换，也就没有会失败的 unwrap。
+            const MAX_DEVICE_NAME_LEN: usize = 4096;
+            let mut len = 0usize;
+            while len < MAX_DEVICE_NAME_LEN && *info.name.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(info.name, len);
             Some(String::from_utf16_lossy(slice))
         }
     } else {
