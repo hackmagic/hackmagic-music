@@ -222,7 +222,7 @@ pub fn cmd_lyric(args: &LyricArgs) -> Result<()> {
         }
         LyricAction::Search(v) => {
             println!("Searching for lyrics: '{}'...", v.keyword);
-            let rt = tokio::runtime::Runtime::new().unwrap();
+            let rt = crate::runtime();
             match rt.block_on(crate::online::netease_search(&v.keyword)) {
                 Ok(results) => {
                     if results.is_empty() {
@@ -237,7 +237,7 @@ pub fn cmd_lyric(args: &LyricArgs) -> Result<()> {
                 }
                 Err(e) => {
                     eprintln!("Search failed: {e}");
-                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    let rt = crate::runtime();
                     if let Ok(qq_results) = rt.block_on(crate::online::qqmusic_search(&v.keyword)) {
                         if !qq_results.is_empty() {
                             println!("QQ Music results:");
@@ -264,7 +264,7 @@ pub fn cmd_lyric(args: &LyricArgs) -> Result<()> {
 
             println!("Downloading lyrics for '{keyword}' from {service}...");
 
-            let rt = tokio::runtime::Runtime::new().unwrap();
+            let rt = crate::runtime();
             let result = match service {
                 "qq" | "qqmusic" => {
                     let results = rt.block_on(crate::online::qqmusic_search(keyword))?;
@@ -304,7 +304,7 @@ pub fn cmd_lyric(args: &LyricArgs) -> Result<()> {
 
 /// Look up metadata from `MusicBrainz`
 pub fn cmd_musicbrainz(args: &MusicBrainzArgs) -> Result<()> {
-    let rt = tokio::runtime::Runtime::new().unwrap();
+    let rt = crate::runtime();
     let keyword = args.keyword.clone().unwrap_or_default();
     let (title, artist) = if keyword.is_empty() {
         let pl = get_player().playlist_mut();
@@ -464,13 +464,13 @@ pub fn cmd_cover(args: &CoverArgs) -> Result<()> {
             let keyword = if keyword.is_empty() { &track.file_name } else { keyword };
 
             println!("Searching album cover for '{keyword}'...");
-            let rt = tokio::runtime::Runtime::new().unwrap();
+            let rt = crate::runtime();
             match rt.block_on(crate::online::netease_search(keyword)) {
                 Ok(results) => {
                     if let Some(cover_url) = results.first().and_then(|r| r.cover_url.as_ref()) {
                         let audio_path = std::path::Path::new(&track.file_path);
                         let cover_path = audio_path.with_file_name("cover.jpg");
-                        let rt = tokio::runtime::Runtime::new().unwrap();
+                        let rt = crate::runtime();
                         match rt.block_on(crate::online::download_cover(cover_url, cover_path.to_str().unwrap())) {
                             Ok(()) => println!("\u{2705} Cover saved to: {}", cover_path.display()),
                             Err(e) => eprintln!("Cover download failed: {e}"),
@@ -827,7 +827,7 @@ pub fn cmd_tag(args: &TagArgs) -> Result<()> {
 
             println!("Searching for '{}' on {}...", keyword.trim(), v.service);
 
-            let rt = tokio::runtime::Runtime::new().unwrap();
+            let rt = crate::runtime();
             let results = match v.service.as_str() {
                 "qq" | "qqmusic" => rt.block_on(crate::online::qqmusic_search(keyword.trim())),
                 _ => rt.block_on(crate::online::netease_search(keyword.trim())),

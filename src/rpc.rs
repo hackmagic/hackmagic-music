@@ -1104,8 +1104,7 @@ pub fn start_rpc_server(player: Arc<Player>, port: u16) {
         ServeDir::new(&gui_path).append_index_html_on_directories(true),
     );
 
-    tokio::runtime::Runtime::new()
-        .unwrap()
+    crate::runtime()
         .block_on(async {
             let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
             tracing::info!("RPC server listening on http://{}", addr);

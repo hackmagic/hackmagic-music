@@ -102,7 +102,7 @@ pub fn cmd_lastfm(args: &LastfmArgs) -> Result<()> {
 
                 if parts.len() >= 3 {
                     let token = parts[2];
-                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    let rt = crate::runtime();
                     match rt.block_on(crate::lastfm::LastfmApi::get_session(parts[0], parts[1], token)) {
                         Ok((session_key, name)) => {
                             Config::set("lastfm.session_key", &session_key).ok();
@@ -118,7 +118,7 @@ pub fn cmd_lastfm(args: &LastfmArgs) -> Result<()> {
                         }
                     }
                 } else {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    let rt = crate::runtime();
                     match rt.block_on(crate::lastfm::LastfmApi::authenticate(parts[0], parts[1])) {
                         Ok(token) => {
                             println!("After authorizing, run with the token as 4th argument:");
@@ -138,7 +138,7 @@ pub fn cmd_lastfm(args: &LastfmArgs) -> Result<()> {
             let pl = get_player().playlist_mut();
             if let Some(track) = pl.current_track() {
                 if let Some(api) = crate::lastfm::LastfmApi::from_config() {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    let rt = crate::runtime();
                     match rt.block_on(api.love(track)) {
                         Ok(()) => println!("\u{2665} Loved on Last.fm: {}", track.display_name("title")),
                         Err(e) => eprintln!("Last.fm love failed: {e}"),
@@ -152,7 +152,7 @@ pub fn cmd_lastfm(args: &LastfmArgs) -> Result<()> {
             let pl = get_player().playlist_mut();
             if let Some(track) = pl.current_track() {
                 if let Some(api) = crate::lastfm::LastfmApi::from_config() {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
+                    let rt = crate::runtime();
                     match rt.block_on(api.unlove(track)) {
                         Ok(()) => println!("\u{2661} Un-loved on Last.fm: {}", track.display_name("title")),
                         Err(e) => eprintln!("Last.fm unlove failed: {e}"),
@@ -173,7 +173,7 @@ pub fn cmd_lastfm(args: &LastfmArgs) -> Result<()> {
                         Config::load().lastfm.least_dur,
                     ) {
                         let ts = chrono::Utc::now().timestamp();
-                        let rt = tokio::runtime::Runtime::new().unwrap();
+                        let rt = crate::runtime();
                         match rt.block_on(api.scrobble(track, ts)) {
                             Ok(()) => println!("Scrobbled to Last.fm: {} (at {:.0}s)", track.display_name("title"), pos.as_secs()),
                             Err(e) => eprintln!("Scrobble failed: {e}"),
@@ -767,7 +767,7 @@ pub fn cmd_daemon(args: &DaemonArgs) -> Result<()> {
                                     let track_data = track.clone();
                                     std::thread::spawn(move || {
                                         if let Some(api) = crate::lastfm::LastfmApi::from_config() {
-                                            let rt = tokio::runtime::Runtime::new().unwrap();
+                                            let rt = crate::runtime();
                                             match rt.block_on(api.scrobble(&track_data, ts)) {
                                                 Ok(()) => tracing::info!("Auto-scrobbled: {}", track_data.display_name("title")),
                                                 Err(e) => tracing::warn!("Auto-scrobble failed: {}", e),
@@ -778,7 +778,7 @@ pub fn cmd_daemon(args: &DaemonArgs) -> Result<()> {
                                     let track_data2 = track.clone();
                                     std::thread::spawn(move || {
                                         if let Some(api) = crate::lastfm::LastfmApi::from_config() {
-                                            let rt = tokio::runtime::Runtime::new().unwrap();
+                                            let rt = crate::runtime();
                                             let _ = rt.block_on(api.now_playing(&track_data2));
                                         }
                                     });
@@ -856,11 +856,7 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 pub fn check_update_background() {
     let current_ver = env!("CARGO_PKG_VERSION");
     let source = Config::load().general.update_source;
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    let info = rt.block_on(async {
+    let info = crate::runtime().block_on(async {
         let client = reqwest::Client::builder()
             .user_agent("hm")
             .timeout(std::time::Duration::from_secs(10))
@@ -889,9 +885,7 @@ fn check_for_update(download: bool) -> Result<()> {
     let source = Config::load().general.update_source;
     println!("  Current version: v{current_ver}");
 
-    let rt = tokio::runtime::Runtime::new()
-        .map_err(|e| PlayerError::Other(format!("Cannot create runtime: {e}")))?;
-    let info = rt.block_on(async {
+    let info = crate::runtime().block_on(async {
         let client = reqwest::Client::builder()
             .user_agent("hm")
             .timeout(std::time::Duration::from_secs(10))
@@ -926,7 +920,7 @@ fn check_for_update(download: bool) -> Result<()> {
                 println!("\n  Download: {html_url}");
 
                 if download {
-                    auto_download_and_replace(&rt, &json)?;
+                    auto_download_and_replace(crate::runtime(), &json)?;
                 }
             } else {
                 println!("  You have the latest version (v{current_ver})");

@@ -9,9 +9,20 @@ pub mod audio_common;
 use std::sync::OnceLock;
 
 /// Global Tokio runtime shared across the entire application.
+///
+/// All blocking CLI/daemon paths call `block_on` on this instance instead of
+/// creating a fresh `Runtime` per operation: a new runtime spawns its own worker
+/// threads and I/O driver, which is pure overhead when the call is short-lived.
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime"))
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Runtime::new().unwrap_or_else(|e| {
+            // 创建 runtime 失败基本等于系统资源耗尽，没有可恢复路径；
+            // 记录错误后直接终止，避免在半初始化状态下继续运行。
+            tracing::error!("Failed to create Tokio runtime: {e}");
+            std::process::abort()
+        })
+    })
 }
 pub mod bass;
 pub mod charset;
